@@ -12,6 +12,20 @@ is healthy again the normal monitor IP is restored.
 Plugin Changelog
 ================
 
+1.23
+
+* Cloudflare updates and Pushover messages run in the background with a
+  time limit. A dead line or DNS no longer delays the line checks, the
+  way back to the main line or stopping the plugin.
+* The plugin remembers which gateway it has switched. Changing the
+  gateway or the fake monitor IP during a failover no longer leaves the
+  old gateway on the fake monitor IP.
+* Stopping or disabling the plugin waits longer for a running check, and
+  "Restore" reports an error if it failed.
+* Errors in the plugin's firewall hook can no longer stop OPNsense from
+  loading its rules.
+* Checks no longer wait for a firewall reload started by the plugin.
+
 1.22
 
 * Notifications after switching back no longer wait until dpinger

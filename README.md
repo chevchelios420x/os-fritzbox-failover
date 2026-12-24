@@ -133,6 +133,8 @@ Tipp: Eine Testadresse, die **nur** von der öffentlichen IP deiner Hauptleitung
 | „Apply“, Dienst-Neustart, Reboot, Update | **bleibt erhalten**. Der Dienst setzt nach dem Start fort und schaltet erst zurück, wenn die Hauptleitung wirklich wieder gesund ist. |
 | Plugin deaktivieren, Testmodus einschalten | normale Monitor-IP wird zurückgesetzt, OPNsense schaltet zurück auf die Hauptleitung |
 | Plugin deinstallieren | normale Monitor-IP wird zurückgesetzt |
+| Anderes Haupt-Gateway ausgewählt | das bisherige Gateway bekommt seine normale Monitor-IP zurück |
+| Fake-Monitor-IP geändert | der Failover läuft mit der neuen Fake-IP weiter |
 | Dienst nur gestoppt (Plugin bleibt aktiv) | **bleibt erhalten** (Internet läuft weiter über die Failover-Leitung). Die Statusseite zeigt das an. |
 
 Nach einem Neustart der OPNsense misst das Plugin die ersten 2 Minuten nur und schaltet nicht um. So löst eine noch nicht fertige WAN-Verbindung beim Booten keinen Failover aus.
@@ -159,7 +161,7 @@ Bei jedem Failover (und auf Wunsch bei der Rückschaltung) kommt eine Pushover-N
 
 Die Nachricht enthält Uhrzeit, Grund und die öffentliche IPv4-Adresse der jetzt genutzten Leitung. Trägst du das **Backup gateway** ein, wird die IP gezielt über die Failover-Leitung (Failover) bzw. die Hauptleitung (Rückschaltung) abgefragt. Die Dienste dafür sind einstellbar, Standard `https://ifconfig.me/ip` und `https://ip.me`; mindestens zwei eintragen, falls einer ausfällt. Nötig sind ein **Application API Token** (pushover.net → Your Applications → Create an Application) und dein **User Key**. Mit **„Send test push“** prüfst du die Einstellungen.
 
-Kommt Cloudflare oder Pushover nicht durch (z. B. direkt beim Ausfall), versucht es das Plugin bei jeder Prüfung erneut. Beides passiert nur bei echten Umschaltungen und beim Test-Failover, nie im Testmodus.
+Kommt Cloudflare oder Pushover nicht durch (z. B. direkt beim Ausfall), versucht es das Plugin so lange erneut, bis es klappt (Nachrichten höchstens einen Tag lang). Das läuft im Hintergrund und hält die Leitungsprüfung nicht auf. Beides passiert nur bei echten Umschaltungen und beim Test-Failover, nie im Testmodus.
 
 ### Umschalt-Verlauf
 

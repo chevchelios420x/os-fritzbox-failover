@@ -263,7 +263,14 @@ POSSIBILITY OF SUCH DAMAGE.
                 '{{ lang._("Restore") }}',
                 '{{ lang._("Cancel") }}',
                 function () {
-                    ajaxCall('/api/fritzfailover/service/restore', {}, function () {
+                    ajaxCall('/api/fritzfailover/service/restore', {}, function (data) {
+                        if (!data || data.status !== 'ok') {
+                            BootstrapDialog.alert({
+                                type: BootstrapDialog.TYPE_DANGER,
+                                title: '{{ lang._("Restore normal monitor IP") }}',
+                                message: $('<div/>').text((data && data.message) || '{{ lang._("Request failed.") }}')
+                            });
+                        }
                         updateState();
                     });
                 },

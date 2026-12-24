@@ -29,7 +29,12 @@
 function fritzfailover_services()
 {
     $services = [];
-    $mdl = new \OPNsense\FritzFailover\FritzFailover();
+    try {
+        $mdl = new \OPNsense\FritzFailover\FritzFailover();
+    } catch (\Throwable $e) {
+        syslog(LOG_ERR, 'fritzfailover: service not registered: ' . $e->getMessage());
+        return $services;
+    }
 
     if ((string)$mdl->enabled == '1') {
         $services[] = [
@@ -54,11 +59,22 @@ function fritzfailover_services()
  * line would never be seen as healthy again. One quick outbound pass rule per
  * probe target, sourced from the cable interface address, routed to the cable
  * gateway. Nothing else is matched.
+ *
+ * OPNsense calls this hook without catching errors, also at boot before the
+ * interfaces are configured. An error here must never stop the rule set from
+ * being loaded: in that case only the plugin's own rules are missing.
  */
 function fritzfailover_firewall($fw)
 {
-    global $config;
+    try {
+        fritzfailover_register_rules($fw);
+    } catch (\Throwable $e) {
+        syslog(LOG_ERR, 'fritzfailover: test ping rules not registered: ' . $e->getMessage());
+    }
+}
 
+function fritzfailover_register_rules($fw)
+{
     $mdl = new \OPNsense\FritzFailover\FritzFailover();
     if ((string)$mdl->enabled != '1' || (string)$mdl->fw_rules != '1') {
         return;

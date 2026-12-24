@@ -73,7 +73,12 @@ class ServiceController extends ApiMutableServiceControllerBase
         if (!$this->request->isPost()) {
             return ['status' => 'failed', 'message' => 'POST required'];
         }
-        (new Backend())->configdRun('fritzfailover restore');
+        if (trim((string)(new Backend())->configdRun('fritzfailover restore')) !== 'OK') {
+            return [
+                'status' => 'failed',
+                'message' => gettext('The normal monitor IP could not be restored. Please try again and check the system log.')
+            ];
+        }
         return ['status' => 'ok'];
     }
 

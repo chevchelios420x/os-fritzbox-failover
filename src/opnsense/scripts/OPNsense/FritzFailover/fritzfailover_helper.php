@@ -33,6 +33,7 @@
  * OPNsense\Routing\Gateways model.
  *
  * usage: fritzfailover_helper.php config|curlcfg|gwinfo|gwlist|setmonitor <ipv4>
+ *        resetmonitor <gateway> <from> <to>
  *        cfsync normal|failover | cfcheck | pushover <title> <message> | pushtest
  */
 
@@ -113,7 +114,6 @@ function http_json($method, $url, $headers = [], $body = null, $form = null)
     }
     $raw = curl_exec($ch);
     $err = curl_error($ch);
-    curl_close($ch);
     if ($raw === false) {
         return [null, 'connection failed: ' . $err];
     }
@@ -236,7 +236,6 @@ function public_ipv4($services, $fib = '')
             CURLOPT_HTTPHEADER => ['Accept: text/plain'],
         ]);
         $raw = curl_exec($ch);
-        curl_close($ch);
         $ip = is_string($raw) ? trim($raw) : '';
         if (is_ipv4($ip)) {
             return $ip;
@@ -481,6 +480,29 @@ switch ($cmd) {
         echo "ok\n";
         break;
 
+    case 'resetmonitor':
+        /* resetmonitor <gateway> <from> <to>: only if the gateway still has <from> */
+        $name = $argv[2] ?? '';
+        $from = $argv[3] ?? '';
+        $to = $argv[4] ?? '';
+        if (!is_ipv4($from) || !is_ipv4($to)) {
+            fail('invalid monitor address');
+        }
+        Config::getInstance()->lock();
+        $gwmdl = new Gateways();
+        $uuid = find_persisted_gateway($gwmdl, $name);
+        $current = $uuid !== null ? (string)$gwmdl->getNodeByReference('gateway_item.' . $uuid)->monitor : '';
+        if ($current !== $from) {
+            Config::getInstance()->unlock();
+            echo "unchanged\n";
+            break;
+        }
+        $gwmdl->createOrUpdateGateway(['monitor' => $to], $uuid);
+        Config::getInstance()->save(null, false);
+        Config::getInstance()->unlock();
+        echo "changed\n";
+        break;
+
     default:
-        fail('usage: fritzfailover_helper.php config|curlcfg|gwinfo|gwlist|setmonitor <ipv4>', 2);
+        fail('usage: fritzfailover_helper.php config|curlcfg|gwinfo|gwlist|setmonitor <ipv4>|resetmonitor <gateway> <from> <to>', 2);
 }

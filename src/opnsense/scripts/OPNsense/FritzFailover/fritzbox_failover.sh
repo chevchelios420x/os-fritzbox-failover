@@ -55,6 +55,8 @@
 #                     exactly the same switch as a real failover (monitor IP
 #                     changed, dpinger restarted, OPNsense fails over natively),
 #                     followed by the same switch back
+#   notify            deliver pending DNS updates and push messages (started in
+#                     the background by the check)
 #   testfailover-end  end a running test failover (called by its timer)
 
 set -u
@@ -91,12 +93,26 @@ FW_RELOAD_FILE="${RUNDIR}/fritzfailover.fw_reload"
 FW_RELOAD_PAUSE=900
 DEBUG_HOURS=12
 DEBUG_MAX_BYTES=20971520
-# desired Cloudflare DNS target (normal|failover) until the update succeeded
+# desired Cloudflare DNS target (normal|failover) until the update succeeded;
+# the notifier moves it to CF_WORK_FILE while it works on it
 CF_PENDING_FILE="${RUNDIR}/fritzfailover.cf_pending"
-# Pushover messages not delivered yet:
+CF_WORK_FILE="${RUNDIR}/fritzfailover.cf_work"
+# Pushover messages not delivered yet, one file "<epoch>.<pid>" per message:
 #   "<epoch><TAB><failover|failback><TAB><title><TAB><message>"
-PUSH_QUEUE_FILE="${RUNDIR}/fritzfailover.push_queue"
+PUSH_QUEUE_DIR="${RUNDIR}/fritzfailover.pushqueue"
+# last error of the notifier, shown on the status page
+NOTIFY_ERR_FILE="${RUNDIR}/fritzfailover.notify_error"
+NOTIFY_LOCK="${RUNDIR}/fritzfailover.notify.lck"
+# one notifier run retries this long and is killed after NOTIFY_LIMIT seconds;
+# the next check starts a new one if something is still pending
+NOTIFY_RETRY=420
+NOTIFY_LIMIT=600
+# gateway whose monitor IP the plugin has switched to the fake one:
+#   "<gateway> <fake monitor IP> <normal monitor IP>"
+SWITCHED_FILE="${HISTORY_DIR}/switched"
 TAG="fritzfailover"
+# seconds to wait for a running check to finish
+LOCK_WAIT=60
 
 # no switching during the first seconds after boot (WAN may still be coming up)
 STARTUP_GRACE=120
@@ -128,6 +144,7 @@ RECORD_STATS=0
 FORCE_TR064=0
 TEST_LEFT=""
 LAST_STATUS=""
+NOTIFY_ERR=""
 
 log()
 {
@@ -151,10 +168,11 @@ record_event()
 {
 	mkdir -p "${HISTORY_DIR}" 2>/dev/null || return 0
 	_detail=$(printf '%s' "$2" | tr -d '"\\\000-\037' | cut -c1-200)
-	printf '%s %s %s\n' "$(date +%s)" "$1" "${_detail}" >> "${HISTORY_FILE}"
-	tail -n "${HISTORY_KEEP}" "${HISTORY_FILE}" > "${HISTORY_FILE}.tmp" 2>/dev/null &&
-	    mv -f "${HISTORY_FILE}.tmp" "${HISTORY_FILE}"
-	chmod 644 "${HISTORY_FILE}" 2>/dev/null
+	# own lock: the check and the notifier may both record events
+	/usr/bin/lockf -k -s -t 5 "${RUNDIR}/fritzfailover.history.lck" /bin/sh -c '
+		printf "%s\n" "$2" >> "$1"
+		tail -n "$3" "$1" > "$1.tmp" 2>/dev/null && mv -f "$1.tmp" "$1"
+		chmod 644 "$1"' sh "${HISTORY_FILE}" "$(date +%s) $1 ${_detail}" "${HISTORY_KEEP}" 2>/dev/null
 }
 
 # Human readable reason for a switch event (FRITZ!Box status and/or pings).
@@ -598,51 +616,87 @@ evaluate()
 	fi
 }
 
-# Cloudflare DNS: brings the record to the pending target; retried on every
-# check until it succeeds, so a temporary API problem is caught up later.
+# Notifications (Cloudflare DNS, Pushover) ------------------------------------
+#
+# Both need the internet and can block for more than a minute while a line or
+# the DNS is dead. They run in a process of their own (the notifier) with its
+# own lock and a hard time limit, so they never delay the line checks, a switch
+# or a stop request.
+
+notify_pending()
+{
+	[ -f "${CF_PENDING_FILE}" ] || [ -f "${CF_WORK_FILE}" ] ||
+	    [ -n "$(ls "${PUSH_QUEUE_DIR}" 2>/dev/null)" ]
+}
+
+# starts the notifier in the background; ends at once if one is running
+notify_start()
+{
+	/usr/sbin/daemon -f "$0" notify
+}
+
+# hands an unfinished DNS target back, unless a newer one was requested
+cf_requeue()
+{
+	ln "${CF_WORK_FILE}" "${CF_PENDING_FILE}" 2>/dev/null
+	rm -f "${CF_WORK_FILE}"
+}
+
+# Cloudflare DNS: brings the record to the pending target. Returns 1 if the
+# update failed and has to be retried.
 cf_sync()
 {
+	# left over from a killed notifier
+	[ -f "${CF_WORK_FILE}" ] && cf_requeue
 	[ -f "${CF_PENDING_FILE}" ] || return 0
 	if [ "${FF_CF_ENABLED:-0}" != "1" ]; then
 		rm -f "${CF_PENDING_FILE}"
 		return 0
 	fi
-	_want=$(cat "${CF_PENDING_FILE}" 2>/dev/null)
-	case "${_want}" in normal|failover) ;; *) rm -f "${CF_PENDING_FILE}"; return 0 ;; esac
+	mv -f "${CF_PENDING_FILE}" "${CF_WORK_FILE}" || return 1
+	_want=$(cat "${CF_WORK_FILE}" 2>/dev/null)
+	case "${_want}" in normal|failover) ;; *) rm -f "${CF_WORK_FILE}"; return 0 ;; esac
 	if _out=$(${HELPER} cfsync "${_want}" 2>&1); then
-		rm -f "${CF_PENDING_FILE}"
+		rm -f "${CF_WORK_FILE}"
 		log "Cloudflare: ${_out}"
 		case "${_out}" in *"now points"*) record_event dns "${_out}" ;; esac
-	else
-		log_err "Cloudflare DNS update (${_want}) failed, will retry: ${_out}"
-		MESSAGE="${MESSAGE}${MESSAGE:+; }Cloudflare DNS update failed, retrying: ${_out}"
+		return 0
 	fi
+	cf_requeue
+	log_err "Cloudflare DNS update (${_want}) failed, will retry: ${_out}"
+	NOTIFY_ERR="Cloudflare DNS update failed, retrying: ${_out}"
+	return 1
 }
 
 # Sends queued Pushover messages once OPNsense has really switched: a
 # failover message waits until OPNsense reports the cable gateway as not
 # online, a failback message until it is online again (so the message and
 # the public IP reflect the line actually in use). After 5 minutes a message
-# is sent anyway with a note. Undelivered messages are retried on every check;
-# messages older than a day are dropped.
+# is sent anyway with a note. Undelivered messages are retried; messages older
+# than a day are dropped.
 push_sync()
 {
-	[ -s "${PUSH_QUEUE_FILE}" ] || return 0
+	[ -n "$(ls "${PUSH_QUEUE_DIR}" 2>/dev/null)" ] || return 0
 	if [ "${FF_PO_ENABLED:-0}" != "1" ]; then
-		rm -f "${PUSH_QUEUE_FILE}"
+		rm -rf "${PUSH_QUEUE_DIR}"
 		return 0
 	fi
-	_now=$(date +%s)
 	_slept=""
 	unset _rtif
 	_cable=$(${HELPER} gwstatus 2>/dev/null | awk '{ print $1 }')
-	_keep="${PUSH_QUEUE_FILE}.tmp"
-	: > "${_keep}"
 	_tab=$(printf '\t')
-	while IFS="${_tab}" read -r _ts _kind _title _msg; do
-		is_uint "${_ts}" || continue
-		_age=$((_now - _ts))
-		[ "${_age}" -gt 86400 ] && continue
+	for _file in "${PUSH_QUEUE_DIR}"/[0-9]*; do
+		[ -f "${_file}" ] || continue
+		IFS="${_tab}" read -r _ts _kind _title _msg < "${_file}"
+		if ! is_uint "${_ts}"; then
+			rm -f "${_file}"
+			continue
+		fi
+		_age=$(($(date +%s) - _ts))
+		if [ "${_age}" -gt 86400 ]; then
+			rm -f "${_file}"
+			continue
+		fi
 		_ready=0
 		case "${_kind}:${_cable}" in
 		failover:none|failover:unknown|failover:) ;;
@@ -659,15 +713,14 @@ push_sync()
 				_ready=1
 			fi
 		fi
+		# already switched again: nothing to wait for, keep the order
+		[ "${_file##*/}" = "$(ls "${PUSH_QUEUE_DIR}" 2>/dev/null | tail -n 1)" ] || _ready=1
 		_note=""
 		if [ "${_ready}" != "1" ]; then
-			if [ "${_age}" -lt 300 ]; then
-				printf '%s\t%s\t%s\t%s\n' "${_ts}" "${_kind}" "${_title}" "${_msg}" >> "${_keep}"
-				continue
-			fi
+			[ "${_age}" -lt 300 ] && continue
 			_note=" (note: OPNsense did not report the expected gateway state within 5 minutes, current state: ${_cable:-unknown})"
 		fi
-		if [ "${_ready}" = "1" ] && [ -z "${_slept:-}" ]; then
+		if [ "${_ready}" = "1" ] && [ -z "${_slept}" ]; then
 			# let routing settle after OPNsense switched (once per run)
 			_d=${FF_PO_DELAY:-5}
 			is_uint "${_d}" || _d=5
@@ -682,26 +735,49 @@ push_sync()
 			_pfib=$(cable_fib)
 		fi
 		if _out=$(${HELPER} pushover "${_title}" "${_when}: ${_msg}${_note}" "${_kind}" "${_pfib}" 2>&1); then
+			rm -f "${_file}"
 			log "Pushover: sent '${_title}'"
 		else
 			log_err "Pushover notification failed, will retry: ${_out}"
-			printf '%s\t%s\t%s\t%s\n' "${_ts}" "${_kind}" "${_title}" "${_msg}" >> "${_keep}"
+			NOTIFY_ERR="${NOTIFY_ERR}${NOTIFY_ERR:+; }Pushover notification failed, retrying: ${_out}"
 		fi
-	done < "${PUSH_QUEUE_FILE}"
-	mv -f "${_keep}" "${PUSH_QUEUE_FILE}"
-	[ -s "${PUSH_QUEUE_FILE}" ] || rm -f "${PUSH_QUEUE_FILE}"
+	done
+}
+
+# The notifier: works until nothing is pending any more, at most NOTIFY_RETRY
+# seconds.
+do_notify()
+{
+	_begin=$(date +%s)
+	while notify_pending; do
+		NOTIFY_ERR=""
+		if load_config; then
+			load_gateway
+			cf_sync
+			push_sync
+		fi
+		if [ -n "${NOTIFY_ERR}" ]; then
+			printf '%s' "${NOTIFY_ERR}" > "${NOTIFY_ERR_FILE}"
+		else
+			rm -f "${NOTIFY_ERR_FILE}"
+		fi
+		notify_pending || break
+		[ $(($(date +%s) - _begin)) -lt ${NOTIFY_RETRY} ] || break
+		sleep 10
+	done
+	return 0
 }
 
 # Side effects of a real switch: Cloudflare DNS and Pushover. Never in test
-# mode. $1 = failover|failback, $2 = text for the notification.
+# mode. $1 = failover|failback, $2 = text for the notification. Only queues
+# the work and starts the notifier.
 notify_switch()
 {
 	[ "${FF_DRY_RUN}" = "1" ] && return 0
 	if [ "${FF_CF_ENABLED:-0}" = "1" ]; then
 		_t=normal
 		[ "$1" = "failover" ] && _t=failover
-		echo "${_t}" > "${CF_PENDING_FILE}"
-		cf_sync
+		echo "${_t}" > "${CF_PENDING_FILE}.tmp" && mv -f "${CF_PENDING_FILE}.tmp" "${CF_PENDING_FILE}"
 	fi
 	if [ "${FF_PO_ENABLED:-0}" = "1" ]; then
 		if [ "$1" = "failover" ] || [ "${FF_PO_FAILBACK:-1}" = "1" ]; then
@@ -710,10 +786,58 @@ notify_switch()
 			else
 				_title="Cable line active again"
 			fi
-			printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "${_title}" "$(printf '%s' "$2" | tr -d '\t\n')" >> "${PUSH_QUEUE_FILE}"
-			push_sync
+			_ts=$(date +%s)
+			mkdir -p "${PUSH_QUEUE_DIR}"
+			printf '%s\t%s\t%s\t%s\n' "${_ts}" "$1" "${_title}" "$(printf '%s' "$2" | tr -d '\t\n')" > "${PUSH_QUEUE_DIR}/.new.$$" &&
+			    mv -f "${PUSH_QUEUE_DIR}/.new.$$" "${PUSH_QUEUE_DIR}/${_ts}.$$"
 		fi
 	fi
+	notify_pending && notify_start
+	return 0
+}
+
+mark_switched()
+{
+	mkdir -p "${HISTORY_DIR}" 2>/dev/null
+	printf '%s %s %s\n' "$1" "$2" "$3" > "${SWITCHED_FILE}.tmp" && mv -f "${SWITCHED_FILE}.tmp" "${SWITCHED_FILE}"
+}
+
+# If the gateway or the fake monitor IP was changed in the settings during a
+# failover, the switched gateway would keep the old fake IP for ever. The note
+# in SWITCHED_FILE tells what was switched:
+#   other gateway now:  the old one gets its normal monitor IP back
+#   other fake IP now:  the failover goes on with the new fake IP
+# A monitor IP that is not the noted fake IP any more is never touched.
+settle_switched()
+{
+	[ -f "${SWITCHED_FILE}" ] || return 0
+	_sgw=""; _sbad=""; _sgood=""
+	read -r _sgw _sbad _sgood < "${SWITCHED_FILE}"
+	if [ -z "${_sgood}" ]; then
+		rm -f "${SWITCHED_FILE}"
+		return 0
+	fi
+	[ "${_sgw}" = "${FF_GATEWAY}" ] && [ "${_sbad}" = "${FF_BAD_MONITOR}" ] && return 0
+	_to=${_sgood}
+	[ "${_sgw}" = "${FF_GATEWAY}" ] && _to=${FF_BAD_MONITOR}
+	if ! _out=$(${HELPER} resetmonitor "${_sgw}" "${_sbad}" "${_to}" 2>&1); then
+		log_err "could not set monitor IP of ${_sgw} from ${_sbad} to ${_to}, will retry: ${_out}"
+		return 1
+	fi
+	rm -f "${SWITCHED_FILE}"
+	[ "${_out}" = "changed" ] || return 0
+	/usr/local/sbin/pluginctl -c monitor "${_sgw}" >/dev/null 2>&1
+	log "settings changed during a failover: monitor IP of ${_sgw} set from ${_sbad} to ${_to}"
+	if [ "${_sgw}" = "${FF_GATEWAY}" ]; then
+		mark_switched "${_sgw}" "${_to}" "${FF_GOOD_MONITOR}"
+	else
+		record_event restore "other gateway selected, normal monitor IP of ${_sgw} restored"
+		_dry=${FF_DRY_RUN}
+		FF_DRY_RUN=0
+		notify_switch failback "Other gateway selected in the settings, normal monitor IP of ${_sgw} restored."
+		FF_DRY_RUN=${_dry}
+	fi
+	return 0
 }
 
 # Only the monitor IP of the cable gateway is changed and only its dpinger
@@ -730,12 +854,15 @@ apply_monitor()
 		GW_MONITOR="${_new}"
 		return 0
 	fi
+	# note it first, so it can be undone whatever happens from here on
+	[ "${_new}" = "${FF_BAD_MONITOR}" ] && mark_switched "${FF_GATEWAY}" "${_new}" "${FF_GOOD_MONITOR}"
 	if ! ${HELPER} setmonitor "${_new}" >/dev/null 2>&1; then
 		log_err "could not set monitor IP of ${FF_GATEWAY} to ${_new}"
 		MESSAGE="could not change monitor IP"
 		return 1
 	fi
 	/usr/local/sbin/pluginctl -c monitor "${FF_GATEWAY}" >/dev/null 2>&1
+	[ "${_new}" = "${FF_BAD_MONITOR}" ] || rm -f "${SWITCHED_FILE}"
 	GW_MONITOR="${_new}"
 	return 0
 }
@@ -789,7 +916,8 @@ fw_check()
 	if [ $(($(date +%s) - _last)) -ge ${FW_RELOAD_PAUSE} ]; then
 		date +%s > "${FW_RELOAD_FILE}"
 		log "firewall rules for the test pings missing for${_missing}, reloading the filter"
-		configctl filter reload skip_alias >/dev/null 2>&1 &
+		# detached: the "wait" for the test pings must not wait for it
+		/usr/sbin/daemon -f /usr/local/sbin/configctl filter reload skip_alias
 		FW_TEXT="${FW_TEXT}, filter reload started"
 	fi
 	return 0
@@ -821,6 +949,7 @@ run_check_inner()
 		write_state "stopped"
 		return 0
 	fi
+	settle_switched
 	if ! load_gateway; then
 		GW_DEVICE=""
 		GW_MONITOR=""
@@ -842,11 +971,18 @@ run_check_inner()
 		return 1
 	fi
 
+	# failover started by a version without this note
+	if [ "${GW_MONITOR}" = "${FF_BAD_MONITOR}" ] && [ ! -f "${SWITCHED_FILE}" ]; then
+		mark_switched "${FF_GATEWAY}" "${FF_BAD_MONITOR}" "${FF_GOOD_MONITOR}"
+	fi
+
 	fw_check
 
 	# catch up DNS updates / notifications that failed earlier
-	cf_sync
-	push_sync
+	if notify_pending; then
+		[ -s "${NOTIFY_ERR_FILE}" ] && MESSAGE=$(cat "${NOTIFY_ERR_FILE}")
+		notify_start
+	fi
 
 	if [ -f "${TEST_FILE}" ]; then
 		_end=$(cat "${TEST_FILE}" 2>/dev/null)
@@ -959,20 +1095,30 @@ run_check_inner()
 # Unconditionally restores the normal monitor IP if the fake one is active.
 do_restore()
 {
-	load_config || return 0
-	load_gateway || return 0
+	load_config || return 1
+	_failed=0
+	settle_switched || _failed=1
+	load_gateway || return 1
 	if [ "${GW_MONITOR}" = "${FF_BAD_MONITOR}" ]; then
 		log "restoring monitor ${FF_GOOD_MONITOR} on ${FF_GATEWAY}"
 		record_event restore "normal monitor IP restored manually or on stop"
 		FF_DRY_RUN=0
-		apply_monitor "${FF_GOOD_MONITOR}" && notify_switch failback "Normal monitor IP restored on ${FF_GATEWAY}, switched back to the cable line."
+		if apply_monitor "${FF_GOOD_MONITOR}"; then
+			notify_switch failback "Normal monitor IP restored on ${FF_GATEWAY}, switched back to the cable line."
+		else
+			_failed=1
+		fi
 	fi
 	rm -f "${COUNTER_FILE}" "${TEST_FILE}"
 	FAILS=0
 	OKS=0
-	MESSAGE="normal monitor IP active"
+	if [ "${_failed}" = "1" ]; then
+		MESSAGE="could not restore the normal monitor IP, see the system log"
+	else
+		MESSAGE="normal monitor IP active"
+	fi
 	write_state "stopped"
-	return 0
+	return ${_failed}
 }
 
 # rc.d post-stop hook. Restoring is only done when the plugin will no longer
@@ -988,8 +1134,9 @@ do_stopped()
 	if [ "${FF_ENABLED}" != "1" ] || [ "${FF_DRY_RUN}" = "1" ] || [ -f "${TEST_FILE}" ]; then
 		# a test failover must never outlive the monitor
 		do_restore
-		return 0
+		return $?
 	fi
+	settle_switched
 	load_gateway || return 0
 	if [ "${GW_MONITOR}" = "${FF_BAD_MONITOR}" ]; then
 		log "monitor stopped, keeping the active failover on ${FF_GATEWAY}"
@@ -1309,14 +1456,13 @@ selfheal_due()
 	# only while everything is fine and nothing is pending
 	grep -q '^{"status":"ok"' "${STATE_FILE}" 2>/dev/null || return 1
 	[ -f "${TEST_FILE}" ] && return 1
-	[ -s "${PUSH_QUEUE_FILE}" ] && return 1
-	[ -f "${CF_PENDING_FILE}" ] && return 1
+	notify_pending && return 1
 	return 0
 }
 
 locked()
 {
-	/usr/bin/lockf -k -s -t 60 "${LOCK_FILE}" "$0" "$@"
+	/usr/bin/lockf -k -s -t "${LOCK_WAIT}" "${LOCK_FILE}" "$0" "$@"
 }
 
 case "${1:-}" in
@@ -1359,16 +1505,28 @@ check-locked)
 	run_check
 	;;
 stopped)
+	# must not be skipped: a disabled plugin would leave the fake IP behind
+	LOCK_WAIT=180
 	locked stopped-locked
+	_rc=$?
+	[ ${_rc} -eq 0 ] || log_err "stop: the gateway monitor IP could not be checked or restored (code ${_rc})"
+	exit ${_rc}
 	;;
 stopped-locked)
 	do_stopped
 	;;
 restore)
+	LOCK_WAIT=90
 	locked restore-locked
 	;;
 restore-locked)
 	do_restore
+	;;
+notify)
+	/usr/bin/lockf -k -s -t 0 "${NOTIFY_LOCK}" timeout -k 5 "${NOTIFY_LIMIT}" "$0" notify-locked
+	;;
+notify-locked)
+	do_notify
 	;;
 resetstats)
 	rm -f "${STATS_FILE}"

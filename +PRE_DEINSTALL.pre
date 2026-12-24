@@ -14,7 +14,18 @@ if [ "${PKG_UPGRADE:-}" != "true" ] && [ -x "${SCRIPT}" ]; then
 	# real removal: the plugin will no longer manage the gateway, so put the
 	# normal monitor IP back if the fake one is active
 	echo "Restoring the normal gateway monitor IP"
-	"${SCRIPT}" restore >/dev/null 2>&1 || :
+	"${SCRIPT}" restore >/dev/null 2>&1 ||
+	    echo "WARNING: could not restore it, please check the monitor IP under System > Gateways"
+	# give the DNS switch back and the last message up to a minute, then stop it
+	I=0
+	while [ ${I} -lt 30 ] && { [ -f /var/run/fritzfailover.cf_pending ] ||
+	    [ -f /var/run/fritzfailover.cf_work ] ||
+	    [ -n "$(ls /var/run/fritzfailover.pushqueue 2>/dev/null)" ]; }; do
+		sleep 2
+		I=$((I + 1))
+	done
+	pkill -f "fritzbox_failover.sh notify" >/dev/null 2>&1 || :
+	rm -rf /var/run/fritzfailover.cf_pending /var/run/fritzfailover.cf_work /var/run/fritzfailover.pushqueue
 	# empty the plugin's own routing tables (net.fibs itself shrinks at reboot)
 	B=$(cat /var/db/fritzfailover/fib_base 2>/dev/null)
 	case "${B}" in

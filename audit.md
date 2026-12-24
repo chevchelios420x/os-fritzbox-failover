@@ -327,6 +327,13 @@ Pro Prüfung (Standard alle 10 s) 2–3 kurze PHP-Aufrufe, eine UPnP-/TR-064-Anf
 - Prüfabstand: ca. 11,7 s bei Erfolg, ca. 15 s bei fehlschlagenden Pings (Timeout). Ausreißer: Die Prüfung mit der Umschaltung um 09:39:58 dauerte 90 s; die Ursache steht nicht im Debug-Log (Systemlog prüfen).
 - Das Backup-Gateway wird von OPNsense nur gegen den 5G-Router (192.168.1.1) überwacht. Ein Ausfall der Mobilfunkverbindung selbst würde OPNsense nicht bemerken (Konfiguration, nicht Plugin).
 
+### Stabilitätsprüfung (behoben in 1.23)
+
+- **Benachrichtigungen blockierten die Prüfung:** Cloudflare, Pushover und die Abfrage der öffentlichen IP liefen innerhalb der Prüfung. Ohne funktionierendes DNS dauerte ein Versuch gemessen 50 s (Linux; auf FreeBSD rechnerisch etwa 75 s) und wurde bei jeder Prüfung wiederholt. Jetzt laufen sie in einem eigenen Prozess mit eigener Sperre und Zeitlimit (10 Minuten). In der Simulation mit hängendem Push und Cloudflare: Rückkehr zur Hauptleitung nach 2,6 s statt 52 s (3 gute Prüfungen, 1 s Intervall).
+- **Fake-IP blieb stehen:** Beim Stoppen während einer blockierten Prüfung wurde die Rückstellung nach 60 s übersprungen; nach einem Wechsel von Gateway oder Fake-IP während eines Failovers behielt das alte Gateway die Fake-IP. Jetzt steht in `/var/db/fritzfailover/switched`, was umgestellt wurde; zurückgestellt wird nur, wenn dort noch genau diese Fake-IP eingetragen ist.
+- **Firewall-Hook ohne Absicherung:** OPNsense ruft `plugins_firewall()` ohne `try/catch` auf, auch beim Booten vor der Einrichtung der Schnittstellen. Ein Fehler im Plugin hätte das Laden aller Regeln abgebrochen. Er wird jetzt abgefangen und protokolliert, dann fehlen nur die Regeln des Plugins.
+- Getestet in einer Simulation und mit dem Original-Code von OPNsense 26.1.11, 26.7.11 und dem Entwicklungsstand 27.1; auf echter Hardware noch zu bestätigen.
+
 ### Restrisiken
 
 - Was sich nur im Dauerbetrieb zeigt (z. B. Verhalten der FRITZ!Box bei Abfragen alle 10 s über Monate oder Speicherverhalten von PHP/OPNsense selbst), lässt sich nicht im Voraus testen. Die Warnung bei ausbleibenden Prüfungen macht ein Hängen sichtbar.
