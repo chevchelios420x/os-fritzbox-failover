@@ -262,6 +262,8 @@ switch ($cmd) {
         emit('FF_TR064_HAS_AUTH', ((string)$mdl->tr064_username !== '' && (string)$mdl->tr064_password !== '') ? '1' : '0');
         emit('FF_GATEWAY', (string)$mdl->gateway);
         emit('FF_BACKUP_GATEWAY', (string)$mdl->backup_gateway);
+        emit('FF_BK_CHECK', (string)$mdl->bk_check);
+        emit('FF_BK_INTERVAL', (int)(string)$mdl->bk_interval);
         emit('FF_GOOD_MONITOR', (string)$mdl->good_monitor);
         emit('FF_BAD_MONITOR', (string)$mdl->bad_monitor);
         $targets = array_filter(explode(',', (string)$mdl->probe_targets), 'is_ipv4');
@@ -435,13 +437,16 @@ switch ($cmd) {
          * of that line prepared by the monitor, empty = normal routing */
         $which = $argv[4] ?? '';
         $fib = $argv[5] ?? '';
-        $pubip = public_ipv4((string)$mdl->pubip_services, $fib);
+        $pubip = $which === 'info' ? '' : public_ipv4((string)$mdl->pubip_services, $fib);
         if ($which === 'failover' && $fib !== '') {
             $pubip .= ' (backup line)';
         } elseif ($which === 'failback' && $fib !== '') {
             $pubip .= ' (cable line)';
         }
-        $message .= "\nPublic IP: {$pubip}";
+        /* messages about the backup line itself carry no public IP */
+        if ($which !== 'info') {
+            $message .= "\nPublic IP: {$pubip}";
+        }
         list($data, $err) = http_json('POST', 'https://api.pushover.net/1/messages.json', [], null, [
             'token' => (string)$mdl->po_token,
             'user' => (string)$mdl->po_user,

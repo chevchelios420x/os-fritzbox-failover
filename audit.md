@@ -334,6 +334,12 @@ Pro Prüfung (Standard alle 10 s) 2–3 kurze PHP-Aufrufe, eine UPnP-/TR-064-Anf
 - **Firewall-Hook ohne Absicherung:** OPNsense ruft `plugins_firewall()` ohne `try/catch` auf, auch beim Booten vor der Einrichtung der Schnittstellen. Ein Fehler im Plugin hätte das Laden aller Regeln abgebrochen. Er wird jetzt abgefangen und protokolliert, dann fehlen nur die Regeln des Plugins.
 - Getestet in einer Simulation und mit dem Original-Code von OPNsense 26.1.11, 26.7.11 und dem Entwicklungsstand 27.1; auf echter Hardware noch zu bestätigen.
 
+### Test der Failover-Leitung (1.24)
+
+- Die Pings laufen über die Routing-Tabelle und eigene Firewall-Regeln der Failover-Leitung (`route-to` Failover-Gateway, Absender deren Schnittstelle). Fehlen diese Regeln, wird nicht getestet statt falsch „OK“ gemeldet.
+- Eigener Prozess mit Sperre und Zeitlimit; die Prüfung der Hauptleitung wartet nicht darauf. Kein Einfluss auf Umschaltungen.
+- Auf echter Hardware noch zu bestätigen.
+
 ### Restrisiken
 
 - Was sich nur im Dauerbetrieb zeigt (z. B. Verhalten der FRITZ!Box bei Abfragen alle 10 s über Monate oder Speicherverhalten von PHP/OPNsense selbst), lässt sich nicht im Voraus testen. Die Warnung bei ausbleibenden Prüfungen macht ein Hängen sichtbar.

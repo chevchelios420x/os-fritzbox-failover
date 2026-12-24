@@ -37,7 +37,7 @@ Die Umschaltung selbst macht immer OPNsense, wie bei jedem Gateway-Ausfall. Das 
 |---|---|---|
 | Monitor-IP des Haupt-Gateways (in `config.xml`, ohne Eintrag in der Konfigurations-Historie) und Neustart von dessen dpinger | bei jeder Umschaltung | löst den Failover bzw. die Rückschaltung aus |
 | Zwei eigene Routing-Tabellen (FreeBSD-FIBs, `net.fibs` wird erhöht) mit je einer Standardroute über das Haupt- bzw. Failover-Gateway | beim Start | Test-Pings und IP-Abfragen laufen gezielt über eine Leitung, egal wohin die Firewall gerade routet. Der übrige Verkehr nutzt weiter die normale Tabelle. |
-| Automatische Firewall-Regeln: pro Testadresse eine ICMP-Regel über das Haupt-Gateway (abschaltbar) | beim Laden der Firewall-Regeln | verhindert, dass eine Regel mit Gateway-Gruppe die Test-Pings im Failover auf die Failover-Leitung umleitet |
+| Automatische Firewall-Regeln: pro Testadresse eine ICMP-Regel über das Haupt-Gateway und, wenn die Failover-Leitung getestet wird, eine über das Failover-Gateway (abschaltbar) | beim Laden der Firewall-Regeln | verhindert, dass eine Regel mit Gateway-Gruppe die Test-Pings im Failover auf die Failover-Leitung umleitet |
 | Neu Laden der Firewall-Regeln | bei „Apply“, bei Installation/Deinstallation und automatisch, wenn die Regeln oben fehlen (höchstens alle 15 Minuten) | damit die Regeln zu den Einstellungen passen |
 | Cloudflare-DNS-Eintrag, Pushover-Nachricht | nur wenn eingerichtet, bei echten Umschaltungen | optional, siehe unten |
 
@@ -99,7 +99,9 @@ Die Weboberfläche ist englisch; dort heißt die Hauptleitung „cable“.
 | How to detect a dead cable line | FRITZ!Box + Ping | wie ein Ausfall erkannt wird (siehe oben) |
 | TR-064 username / password | leer | optional; leer = Status per UPnP ohne Anmeldung |
 | Cable gateway name | – | das Haupt-Gateway, Auswahl aus den gefundenen Gateways |
-| Backup gateway | – | das Failover-Gateway; für die Abfrage der öffentlichen IP über die Failover-Leitung |
+| Backup gateway | – | das Failover-Gateway; für den Test der Failover-Leitung und die Abfrage ihrer öffentlichen IP |
+| Test backup line | an | testet die Failover-Leitung regelmäßig, siehe unten (braucht das Backup gateway) |
+| Backup test interval | 5 min | wie oft die Failover-Leitung getestet wird |
 | Cable interface | Automatisch | Schnittstelle der Hauptleitung, z. B. WAN (`vtnet5`) |
 | Normal monitor IP | `192.168.0.1` | die Haupt-FRITZ!Box |
 | Fake monitor IP | `192.0.2.1` | antwortet nie, löst den Failover aus |
@@ -125,6 +127,17 @@ Im Failover routet die Firewall selbst über die Failover-Leitung. Damit die Tes
 Das Plugin prüft bei jeder Prüfung, ob die Regeln geladen sind (Statuszeile *Firewall rules for test pings*). Fehlen sie, lädt es die Firewall-Regeln neu (höchstens alle 15 Minuten). Steht eine andere Regel mit Gateway davor (z. B. von einem anderen Plugin), zeigt die Statuszeile eine Warnung mit deren Beschreibung.
 
 Tipp: Eine Testadresse, die **nur** von der öffentlichen IP deiner Hauptleitung antwortet (z. B. ein eigener Server mit IP-Freigabe), zeigt eindeutig, ob die Pings wirklich über die Hauptleitung gehen.
+
+### Test der Failover-Leitung
+
+OPNsense überwacht das Failover-Gateway meist nur bis zum Router dahinter. Fällt dort z. B. die SIM oder das Mobilfunknetz aus, merkst du es sonst erst beim nächsten Ausfall der Hauptleitung. Ist ein **Backup gateway** ausgewählt, pingt das Plugin deshalb alle 5 Minuten (einstellbar) die Testadressen über die Failover-Leitung:
+
+- Antwortet dreimal hintereinander **keine** Adresse, steht auf der Statusseite „No internet“, und es kommt eine Pushover-Nachricht (falls eingerichtet, nicht im Testmodus). Nach einem Fehlschlag wird jede Minute erneut getestet, die Warnung kommt also gut 2 Minuten nach dem ersten Fehlschlag.
+- Geht die Leitung wieder, kommt nach drei guten Tests eine Entwarnung.
+- Der Test **informiert nur** und schaltet nichts um. Er läuft getrennt von der Prüfung der Hauptleitung.
+- Datenverbrauch: etwa 10 MB im Monat (3 Adressen, 2 Pings, alle 5 Minuten).
+
+Hauptleitung und Failover-Leitung müssen dafür an verschiedenen Schnittstellen hängen.
 
 ### Verhalten bei Neustart, Deaktivieren und Deinstallieren
 

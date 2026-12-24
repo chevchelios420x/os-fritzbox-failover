@@ -44,11 +44,39 @@ POSSIBILITY OF SUCH DAMAGE.
             'test_start': ['label-warning', '{{ lang._("Test failover started") }}'],
             'test_end': ['label-info', '{{ lang._("Test failover finished") }}'],
             'restore': ['label-info', '{{ lang._("Normal monitor IP restored") }}'],
+            'backup_down': ['label-danger', '{{ lang._("Backup line does not work") }}'],
+            'backup_up': ['label-success', '{{ lang._("Backup line works again") }}'],
             'sim_failover': ['label-default', '{{ lang._("TEST MODE: would switch to backup") }}'],
             'sim_failback': ['label-default', '{{ lang._("TEST MODE: would switch back") }}'],
             'dns': ['label-primary', '{{ lang._("Cloudflare DNS updated") }}']
         };
+        const backupLabels = {
+            'off': ['label-default', '{{ lang._("not tested") }}'],
+            'pending': ['label-default', '{{ lang._("waiting for the first test") }}'],
+            'unknown': ['label-warning', '{{ lang._("Unknown") }}'],
+            'ok': ['label-success', '{{ lang._("OK") }}'],
+            'checking': ['label-warning', '{{ lang._("Result changed, testing again") }}'],
+            'down': ['label-danger', '{{ lang._("No internet") }}']
+        };
         let backupSince = 0;
+
+        function renderBackupLine(b) {
+            const lbl = backupLabels[b && b.state];
+            const cell = $('#ff_backup_line').empty();
+            if (!lbl) {
+                cell.text('-');
+                return;
+            }
+            cell.append($('<span class="label"/>').addClass(lbl[0]).text(lbl[1]));
+            let text = b.state === 'off' ? '{{ lang._("Select the backup gateway and enable \"Test backup line\" below.") }}' : (b.text || '');
+            if (b.state === 'down' && b.since) {
+                text += ' - {{ lang._("since") }} ' + fmtTime(b.since);
+            }
+            if (b.last) {
+                text += ' - {{ lang._("last test") }} ' + fmtTime(b.last);
+            }
+            cell.append(document.createTextNode(' ' + text));
+        }
 
         function fmtTime(epoch) {
             const d = new Date(epoch * 1000);
@@ -128,6 +156,7 @@ POSSIBILITY OF SUCH DAMAGE.
                     $('#ff_stale').hide();
                 }
                 $('#ff_message').text(data.message || '');
+                renderBackupLine(data.backup);
                 renderEvents(data || {});
                 $('#ff_selfheal').text(data.last_selfheal ? fmtTime(data.last_selfheal) : '{{ lang._("not yet") }}');
                 if (state === 'test_failover' && data.test_total) {
@@ -392,6 +421,7 @@ POSSIBILITY OF SUCH DAMAGE.
                         message: $('<pre/>').text(
                             '{{ lang._("FRITZ!Box (TR-064)") }}: ' + (data.tr064 || '-') + '\n' +
                             '{{ lang._("Test ping via cable") }}: ' + (data.ping || '-') + '\n' +
+                            '{{ lang._("Test of the backup line") }}: ' + (data.backup || '-') + '\n' +
                             '{{ lang._("Firewall rules for test pings") }}: ' + (data.fwrules || '-') + '\n' +
                             '{{ lang._("Gateway") }}: ' + (data.gateway || '-') + '\n' +
                             '{{ lang._("Interface") }}: ' + (data.device || '-') + '\n' +
@@ -429,6 +459,7 @@ POSSIBILITY OF SUCH DAMAGE.
                 <tr><td style="width:22%">{{ lang._('State') }}</td><td><span id="ff_state" class="label label-default">-</span></td></tr>
                 <tr><td>{{ lang._('FRITZ!Box line status') }}</td><td id="ff_tr064">-</td></tr>
                 <tr><td>{{ lang._('Test ping via cable') }}</td><td id="ff_ping">-</td></tr>
+                <tr><td>{{ lang._('Test of the backup line') }}</td><td id="ff_backup_line">-</td></tr>
                 <tr><td>{{ lang._('Firewall rules for test pings') }}</td><td id="ff_fwrules">-</td></tr>
                 <tr><td>{{ lang._('Active monitor IP') }}</td><td id="ff_monitor">-</td></tr>
                 <tr><td>{{ lang._('Failures / successes in a row') }}</td><td id="ff_counters">-</td></tr>

@@ -12,6 +12,15 @@ is healthy again the normal monitor IP is restored.
 Plugin Changelog
 ================
 
+1.24
+
+* New: regular test of the backup line. The test addresses are pinged
+  through the backup gateway every few minutes (default 5). If none
+  answers three times in a row, the status page, the history and Pushover
+  warn that the backup line does not work, and again when it is back.
+  Nothing is switched. On by default if a backup gateway is selected.
+* "Test connection" also tests the backup line.
+
 1.23
 
 * Cloudflare updates and Pushover messages run in the background with a

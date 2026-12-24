@@ -75,6 +75,7 @@ function fritzfailover_firewall($fw)
 
 function fritzfailover_register_rules($fw)
 {
+    /* the rules of the monitored line first, then those of the backup line */
     $mdl = new \OPNsense\FritzFailover\FritzFailover();
     if ((string)$mdl->enabled != '1' || (string)$mdl->fw_rules != '1') {
         return;
@@ -83,20 +84,31 @@ function fritzfailover_register_rules($fw)
     if ($gwname === '') {
         return;
     }
-    $gw = null;
+    $gateways = [];
     foreach ((new \OPNsense\Routing\Gateways())->getGateways() as $item) {
-        if (($item['name'] ?? '') === $gwname) {
-            $gw = $item;
-            break;
+        if (!empty($item['interface']) && ($item['ipprotocol'] ?? 'inet') == 'inet') {
+            $gateways[$item['name'] ?? ''] = $item;
         }
     }
-    if ($gw === null || empty($gw['interface']) || ($gw['ipprotocol'] ?? 'inet') != 'inet') {
+    $gw = $gateways[$gwname] ?? null;
+    if ($gw === null) {
         return;
     }
     $ifname = (string)$mdl->interface !== '' ? (string)$mdl->interface : $gw['interface'];
     if (!preg_match('/^(wan|lan|opt[0-9]+)$/', $ifname)) {
         return;
     }
+    fritzfailover_register_line($fw, $mdl, $gwname, $ifname);
+
+    $bkname = (string)$mdl->backup_gateway;
+    $bkif = $gateways[$bkname]['interface'] ?? '';
+    if ((string)$mdl->bk_check == '1' && $bkname !== '' && $bkif !== $ifname && preg_match('/^(wan|lan|opt[0-9]+)$/', $bkif)) {
+        fritzfailover_register_line($fw, $mdl, $bkname, $bkif);
+    }
+}
+
+function fritzfailover_register_line($fw, $mdl, $gwname, $ifname)
+{
     foreach (explode(',', (string)$mdl->probe_targets) as $target) {
         $target = trim($target);
         if (filter_var($target, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {

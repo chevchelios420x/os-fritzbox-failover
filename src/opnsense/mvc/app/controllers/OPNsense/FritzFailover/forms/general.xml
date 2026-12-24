@@ -63,7 +63,19 @@
         <id>fritzfailover.backup_gateway</id>
         <label>Backup gateway (optional)</label>
         <type>text</type>
-        <help>The backup gateway (e.g. the 5G/LTE line). Only used for notifications: the public IP in the failover message is looked up through this line. Leave empty if you do not use Pushover.</help>
+        <help>The backup gateway (e.g. the 5G/LTE line). Used to test this line regularly (see below) and to look up the public IP for the failover message. The plugin never changes this gateway.</help>
+    </field>
+    <field>
+        <id>fritzfailover.bk_check</id>
+        <label>Test backup line</label>
+        <type>checkbox</type>
+        <help>Regularly pings the internet test addresses through the backup line, so you notice a dead backup line (e.g. SIM or mobile network problem) before you need it. OPNsense itself usually only monitors the backup router. If no address answers three times in a row, a warning is shown here and sent by Pushover (if enabled). Only informs, it never switches anything. Needs the backup gateway above.</help>
+    </field>
+    <field>
+        <id>fritzfailover.bk_interval</id>
+        <label>Backup test interval (minutes)</label>
+        <type>text</type>
+        <help>How often the backup line is tested. After a failed test it is repeated every minute. Default: 5 minutes, about 10 MB of mobile data per month with three test addresses and two pings each.</help>
     </field>
     <field>
         <id>fritzfailover.interface</id>

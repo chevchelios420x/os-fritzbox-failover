@@ -54,6 +54,17 @@
             <Mask>/^[a-zA-Z0-9_\-]{1,32}$/</Mask>
             <ValidationMessage>Gateway names consist of letters, digits, underscores and hyphens (max. 32 characters).</ValidationMessage>
         </backup_gateway>
+        <bk_check type="BooleanField">
+            <Default>1</Default>
+            <Required>Y</Required>
+        </bk_check>
+        <bk_interval type="IntegerField">
+            <Default>5</Default>
+            <Required>Y</Required>
+            <MinimumValue>1</MinimumValue>
+            <MaximumValue>1440</MaximumValue>
+            <ValidationMessage>Choose a value between 1 and 1440 minutes.</ValidationMessage>
+        </bk_interval>
         <interface type="InterfaceField">
             <Required>N</Required>
             <BlankDesc>Automatic (use the gateway's interface)</BlankDesc>

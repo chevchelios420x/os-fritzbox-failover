@@ -57,6 +57,8 @@
 #                     followed by the same switch back
 #   notify            deliver pending DNS updates and push messages (started in
 #                     the background by the check)
+#   backup-check      ping test of the backup line (started in the background by
+#                     the check when it is due)
 #   testfailover-end  end a running test failover (called by its timer)
 
 set -u
@@ -110,6 +112,15 @@ NOTIFY_LIMIT=600
 # gateway whose monitor IP the plugin has switched to the fake one:
 #   "<gateway> <fake monitor IP> <normal monitor IP>"
 SWITCHED_FILE="${HISTORY_DIR}/switched"
+# result of the backup line test:
+#   "<gateway> <new|ok|down> <contrary results in a row> <last test> <since>"
+#   second line: details for the status page
+BACKUP_FILE="${RUNDIR}/fritzfailover.backup"
+BACKUP_LOCK="${RUNDIR}/fritzfailover.backup.lck"
+# results in a row before the state changes; the test is repeated after
+# BACKUP_RETRY seconds while a result is not confirmed or the line is down
+BACKUP_CONFIRM=3
+BACKUP_RETRY=60
 TAG="fritzfailover"
 # seconds to wait for a running check to finish
 LOCK_WAIT=60
@@ -163,6 +174,7 @@ json_escape()
 
 # Appends one switch event: "<epoch> <kind> <details>".
 #   kinds: failover, failback, test_start, test_end, restore,
+#          backup_down, backup_up (test of the backup line),
 #          sim_failover, sim_failback (test mode, nothing changed)
 record_event()
 {
@@ -281,6 +293,8 @@ write_state()
 			    } }'
 		fi
 		printf '],'
+		load_backup
+		printf '"backup":{"state":"%s","text":"%s","last":%s,"since":%s},' "$(backup_label)" "$(json_escape "${BK_TEXT}")" "${BK_LAST}" "${BK_SINCE}"
 		if [ -n "${TEST_LEFT}" ]; then
 			printf '"test_left":%s,"test_total":%s,' "${TEST_LEFT}" "${TEST_DURATION}"
 		fi
@@ -596,6 +610,163 @@ probe_ping()
 	return 1
 }
 
+# Test of the backup line ----------------------------------------------------
+#
+# OPNsense monitors the backup gateway only up to its router, so a dead mobile
+# line would go unnoticed until it is needed. Every few minutes the test
+# addresses are pinged through the backup line's own routing table. This only
+# informs (status page, history, Pushover) and never changes a gateway. It
+# runs in a process of its own and does not delay the checks of the main line.
+
+backup_enabled()
+{
+	[ "${FF_BK_CHECK:-0}" = "1" ] && [ -n "${FF_BACKUP_GATEWAY:-}" ]
+}
+
+load_backup()
+{
+	BK_STATE="new"; BK_N=0; BK_LAST=0; BK_SINCE=0; BK_TEXT=""
+	[ -f "${BACKUP_FILE}" ] || return 0
+	{ read -r _bgw _bst _bn _bl _bs; read -r _btext; } < "${BACKUP_FILE}"
+	# other backup gateway selected: start again
+	[ "${_bgw:-}" = "${FF_BACKUP_GATEWAY:-}" ] || return 0
+	case "${_bst:-}" in ok|down) BK_STATE=${_bst} ;; esac
+	is_uint "${_bn:-}" && BK_N=${_bn}
+	is_uint "${_bl:-}" && BK_LAST=${_bl}
+	is_uint "${_bs:-}" && BK_SINCE=${_bs}
+	BK_TEXT=${_btext:-}
+}
+
+# state for the GUI: off|pending|unknown|ok|checking|down
+backup_label()
+{
+	if ! backup_enabled; then echo off
+	elif [ "${BK_LAST}" = "0" ]; then echo pending
+	elif [ "${BK_TEXT#not tested}" != "${BK_TEXT}" ]; then echo unknown
+	elif [ "${BK_STATE}" = "down" ]; then echo down
+	elif [ "${BK_N}" -gt 0 ]; then echo checking
+	else echo "${BK_STATE}"
+	fi
+}
+
+# starts the test in the background if it is due
+backup_start()
+{
+	if ! backup_enabled; then
+		rm -f "${BACKUP_FILE}"
+		return 0
+	fi
+	[ "$(uptime_seconds)" -ge "${STARTUP_GRACE}" ] || return 0
+	load_backup
+	_wait=$((${FF_BK_INTERVAL:-5} * 60))
+	if [ "${BK_STATE}" = "down" ] || [ "${BK_N}" -gt 0 ] || [ "$(backup_label)" = "unknown" ]; then
+		[ "${_wait}" -gt "${BACKUP_RETRY}" ] && _wait=${BACKUP_RETRY}
+	fi
+	_ago=$(($(date +%s) - BK_LAST))
+	# negative: clock was set back
+	[ "${_ago}" -ge 0 ] && [ "${_ago}" -lt "${_wait}" ] && return 0
+	/usr/sbin/daemon -f "$0" backup-check
+}
+
+# Pings the test addresses through the backup line. Sets BK_RESULT to
+# ok|fail|unknown and BK_TEXT.
+probe_backup()
+{
+	BK_RESULT="unknown"
+	if [ -z "${FF_PROBE_TARGETS}" ]; then
+		BK_TEXT="not tested: no test addresses configured"
+		return 0
+	fi
+	if [ -z "${BK_DEVICE:-}" ] || [ -z "${BK_ADDR:-}" ]; then
+		BK_TEXT="not tested: gateway ${FF_BACKUP_GATEWAY} has no interface or address"
+		return 0
+	fi
+	if [ "${BK_DEVICE}" = "${GW_DEVICE:-}" ]; then
+		BK_TEXT="not tested: both gateways use the same interface ${BK_DEVICE}"
+		return 0
+	fi
+	_bsrc=$(ifconfig "${BK_DEVICE}" inet 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
+	if [ -z "${_bsrc}" ]; then
+		BK_RESULT="fail"
+		BK_TEXT="no IPv4 address on ${BK_DEVICE}"
+		return 0
+	fi
+	# without its rules a policy rule could send the pings out through the
+	# main line and wrongly report the backup line as working
+	if [ "${FF_FW_RULES:-0}" = "1" ]; then
+		_bmiss=$(missing_rules "${BK_DEVICE}" "$(pfctl -sr 2>/dev/null)")
+		if [ -n "${_bmiss}" ]; then
+			BK_TEXT="not tested: firewall rules missing for${_bmiss}"
+			return 0
+		fi
+	fi
+	_bfib=$(backup_fib)
+	if [ -z "${_bfib}" ]; then
+		BK_TEXT="not tested: routing table for ${FF_BACKUP_GATEWAY} could not be set up"
+		return 0
+	fi
+	_bdir=$(mktemp -d "${RUNDIR}/fritzfailover.XXXXXX") || { BK_TEXT="not tested: no temporary directory"; return 0; }
+	_i=0
+	for _t in ${FF_PROBE_TARGETS}; do
+		_i=$((_i + 1))
+		probe_one "${_t}" "${_bsrc}" "${_bfib}" > "${_bdir}/${_i}" &
+	done
+	wait
+	_i=0
+	BK_TEXT=""
+	BK_RESULT="fail"
+	for _t in ${FF_PROBE_TARGETS}; do
+		_i=$((_i + 1))
+		_rx=$(cat "${_bdir}/${_i}" 2>/dev/null)
+		is_uint "${_rx}" || _rx=0
+		[ "${_rx}" -gt 0 ] && BK_RESULT="ok"
+		BK_TEXT="${BK_TEXT}${BK_TEXT:+, }${_t} ${_rx}/${FF_PING_COUNT}"
+	done
+	rm -rf "${_bdir}"
+	BK_TEXT="${BK_TEXT} (via ${BK_DEVICE}, table ${_bfib})"
+}
+
+# One test of the backup line; the state only changes after BACKUP_CONFIRM
+# equal results in a row, so a single lost ping never causes a warning.
+do_backup_check()
+{
+	load_config || return 1
+	backup_enabled || return 0
+	load_backup
+	load_gateway || return 1
+	probe_backup
+	_now=$(date +%s)
+	case "${BK_STATE}:${BK_RESULT}" in
+	ok:ok|down:fail|*:unknown)
+		BK_N=0
+		;;
+	new:ok)
+		BK_STATE="ok"; BK_N=0; BK_SINCE=${_now}
+		;;
+	*)
+		BK_N=$((BK_N + 1))
+		if [ "${BK_N}" -ge "${BACKUP_CONFIRM}" ]; then
+			BK_N=0
+			BK_SINCE=${_now}
+			if [ "${BK_RESULT}" = "fail" ]; then
+				BK_STATE="down"
+				log_err "backup line ${FF_BACKUP_GATEWAY} does not work: ${BK_TEXT}"
+				record_event backup_down "Ping: ${BK_TEXT}"
+				notify_backup "Backup line does not work" "No internet through the backup line ${FF_BACKUP_GATEWAY}. A failover would not help right now. ${BK_TEXT}"
+			else
+				BK_STATE="ok"
+				log "backup line ${FF_BACKUP_GATEWAY} works again: ${BK_TEXT}"
+				record_event backup_up "Ping: ${BK_TEXT}"
+				notify_backup "Backup line works again" "The internet can be reached through ${FF_BACKUP_GATEWAY} again. ${BK_TEXT}"
+			fi
+		fi
+		;;
+	esac
+	printf '%s %s %s %s %s\n%s\n' "${FF_BACKUP_GATEWAY}" "${BK_STATE}" "${BK_N}" "${_now}" "${BK_SINCE}" "${BK_TEXT}" > "${BACKUP_FILE}.tmp" &&
+	    mv -f "${BACKUP_FILE}.tmp" "${BACKUP_FILE}"
+	return 0
+}
+
 # Combines both checks into fail|ok|unknown.
 #   fail:    FRITZ!Box reports no connection, or no test address answers
 #   ok:      nothing failed and at least one check positively confirmed it
@@ -688,7 +859,7 @@ push_sync()
 	for _file in "${PUSH_QUEUE_DIR}"/[0-9]*; do
 		[ -f "${_file}" ] || continue
 		IFS="${_tab}" read -r _ts _kind _title _msg < "${_file}"
-		if ! is_uint "${_ts}"; then
+		if ! is_uint "${_ts:-}"; then
 			rm -f "${_file}"
 			continue
 		fi
@@ -702,6 +873,7 @@ push_sync()
 		failover:none|failover:unknown|failover:) ;;
 		failover:*) _ready=1 ;;
 		failback:none) _ready=1 ;;
+		info:*) _ready=1 ;;
 		esac
 		# OPNsense already routes via the expected line (its default route
 		# follows the gateway state), even if dpinger still reports loss/delay
@@ -714,13 +886,13 @@ push_sync()
 			fi
 		fi
 		# already switched again: nothing to wait for, keep the order
-		[ "${_file##*/}" = "$(ls "${PUSH_QUEUE_DIR}" 2>/dev/null | tail -n 1)" ] || _ready=1
+		[ "${_file##*/}" = "$(ls "${PUSH_QUEUE_DIR}" 2>/dev/null | grep -v '\.info$' | tail -n 1)" ] || _ready=1
 		_note=""
 		if [ "${_ready}" != "1" ]; then
 			[ "${_age}" -lt 300 ] && continue
 			_note=" (note: OPNsense did not report the expected gateway state within 5 minutes, current state: ${_cable:-unknown})"
 		fi
-		if [ "${_ready}" = "1" ] && [ -z "${_slept}" ]; then
+		if [ "${_ready}" = "1" ] && [ "${_kind}" != "info" ] && [ -z "${_slept}" ]; then
 			# let routing settle after OPNsense switched (once per run)
 			_d=${FF_PO_DELAY:-5}
 			is_uint "${_d}" || _d=5
@@ -731,7 +903,7 @@ push_sync()
 		_pfib=""
 		if [ "${_kind}" = "failover" ]; then
 			_pfib=$(backup_fib)
-		else
+		elif [ "${_kind}" = "failback" ]; then
 			_pfib=$(cable_fib)
 		fi
 		if _out=$(${HELPER} pushover "${_title}" "${_when}: ${_msg}${_note}" "${_kind}" "${_pfib}" 2>&1); then
@@ -768,6 +940,26 @@ do_notify()
 	return 0
 }
 
+# queue_push <failover|failback|info> <title> <message>
+queue_push()
+{
+	_ts=$(date +%s)
+	_qn="${_ts}.$$"
+	[ "$1" = "info" ] && _qn="${_qn}.info"
+	mkdir -p "${PUSH_QUEUE_DIR}"
+	printf '%s\t%s\t%s\t%s\n' "${_ts}" "$1" "$2" "$(printf '%s' "$3" | tr -d '\t\n')" > "${PUSH_QUEUE_DIR}/.new.$$" &&
+	    mv -f "${PUSH_QUEUE_DIR}/.new.$$" "${PUSH_QUEUE_DIR}/${_qn}"
+}
+
+# message about the backup line, never in test mode
+notify_backup()
+{
+	[ "${FF_DRY_RUN}" = "1" ] && return 0
+	[ "${FF_PO_ENABLED:-0}" = "1" ] || return 0
+	queue_push info "$1" "$2"
+	notify_start
+}
+
 # Side effects of a real switch: Cloudflare DNS and Pushover. Never in test
 # mode. $1 = failover|failback, $2 = text for the notification. Only queues
 # the work and starts the notifier.
@@ -786,10 +978,7 @@ notify_switch()
 			else
 				_title="Cable line active again"
 			fi
-			_ts=$(date +%s)
-			mkdir -p "${PUSH_QUEUE_DIR}"
-			printf '%s\t%s\t%s\t%s\n' "${_ts}" "$1" "${_title}" "$(printf '%s' "$2" | tr -d '\t\n')" > "${PUSH_QUEUE_DIR}/.new.$$" &&
-			    mv -f "${PUSH_QUEUE_DIR}/.new.$$" "${PUSH_QUEUE_DIR}/${_ts}.$$"
+			queue_push "$1" "${_title}" "$2"
 		fi
 	fi
 	notify_pending && notify_start
@@ -867,6 +1056,16 @@ apply_monitor()
 	return 0
 }
 
+# missing_rules <device> <output of pfctl -sr>: test addresses without a loaded
+# rule for that line
+missing_rules()
+{
+	_mr=$(printf '%s\n' "$2" | grep '^pass out' | grep 'proto icmp' | grep -F "route-to ($1 ")
+	for _t in ${FF_PROBE_TARGETS}; do
+		printf '%s\n' "${_mr}" | grep -qF " to ${_t} " || printf ' %s' "${_t}"
+	done
+}
+
 # Checks that the plugin's firewall rules for the test pings are loaded:
 # one "pass out quick route-to (<cable device> ...) proto icmp ... to <target>"
 # per test address. Missing rules trigger a filter reload, at most every
@@ -896,6 +1095,11 @@ fw_check()
 			_first=${_ln}
 		fi
 	done
+	if backup_enabled && [ -n "${BK_DEVICE:-}" ] && [ -n "${BK_ADDR:-}" ] && [ "${BK_DEVICE}" != "${GW_DEVICE}" ]; then
+		_bmiss=$(missing_rules "${BK_DEVICE}" "${_all}")
+		[ -n "${_bmiss}" ] && _missing="${_missing}${_bmiss} (backup line)"
+		_n=$((_n * 2))
+	fi
 	if [ -z "${_missing}" ]; then
 		FW_TEXT="ok (${_n} rules)"
 		# another rule with route-to loaded before the plugin's rules could
@@ -977,6 +1181,7 @@ run_check_inner()
 	fi
 
 	fw_check
+	backup_start
 
 	# catch up DNS updates / notifications that failed earlier
 	if notify_pending; then
@@ -1227,6 +1432,11 @@ do_test()
 	fw_check 0
 	tr064_check
 	probe_ping
+	BK_TEXT="off"
+	if backup_enabled; then
+		probe_backup
+		[ "${BK_RESULT}" = "fail" ] && BK_TEXT="NO INTERNET: ${BK_TEXT}"
+	fi
 	_result=$(evaluate)
 	_res="failed"
 	case "${_result}" in
@@ -1254,10 +1464,11 @@ do_test()
 	elif [ "${GW_MONITOR}" != "${FF_GOOD_MONITOR}" ]; then
 		MESSAGE="${MESSAGE} Note: the gateway currently monitors ${GW_MONITOR}; after the first failover the plugin sets ${FF_GOOD_MONITOR}. Better set it yourself under System > Gateways."
 	fi
-	printf '{"status":"%s","gateway":"%s","device":"%s","monitor":"%s","tr064":"%s","ping":"%s","message":"%s","fwrules":"%s"}\n' \
+	printf '{"status":"%s","gateway":"%s","device":"%s","monitor":"%s","tr064":"%s","ping":"%s","message":"%s","fwrules":"%s","backup":"%s"}\n' \
 	    "${_res}" "$(json_escape "${FF_GATEWAY}")" "$(json_escape "${GW_DEVICE}")" \
 	    "$(json_escape "${GW_MONITOR}")" "$(json_escape "${TR_TEXT}")" \
-	    "$(json_escape "${PING_TEXT}")" "$(json_escape "${MESSAGE}")" "$(json_escape "${FW_TEXT}")"
+	    "$(json_escape "${PING_TEXT}")" "$(json_escape "${MESSAGE}")" "$(json_escape "${FW_TEXT}")" \
+	    "$(json_escape "${BK_TEXT}")"
 }
 
 do_state()
@@ -1327,9 +1538,9 @@ debug_record()
 	_mark=" "
 	[ "${_key}" != "$(cat "${DEBUG_LAST}" 2>/dev/null)" ] && _mark="*"
 	printf '%s' "${_key}" > "${DEBUG_LAST}"
-	printf '%s %s status=%s fails=%s oks=%s monitor=%s | fritzbox: %s | link: %s | ping: %s | fw rules: %s | opnsense: %s | default route: %s | info: %s\n' \
+	printf '%s %s status=%s fails=%s oks=%s monitor=%s | fritzbox: %s | link: %s | ping: %s | backup: %s | fw rules: %s | opnsense: %s | default route: %s | info: %s\n' \
 	    "${_mark}" "$(date '+%Y-%m-%d %H:%M:%S')" "${LAST_STATUS:-?}" "${FAILS:-?}" "${OKS:-?}" "${GW_MONITOR:-?}" \
-	    "${_fb:-no answer}" "${_ln:-no answer}" "${PING_TEXT:--}" "${FW_TEXT:--}" "${_gw:-?}" "${_rt:-?}" "${MESSAGE:-}" >> "${DEBUG_LOG}"
+	    "${_fb:-no answer}" "${_ln:-no answer}" "${PING_TEXT:--}" "$(load_backup; echo "$(backup_label) ${BK_TEXT}")" "${FW_TEXT:--}" "${_gw:-?}" "${_rt:-?}" "${MESSAGE:-}" >> "${DEBUG_LOG}"
 	[ -f "${DEBUG_VERBOSE_FILE}" ] && debug_verbose
 	# size limit: keep the newer half
 	_size=$(stat -f %z "${DEBUG_LOG}" 2>/dev/null || wc -c < "${DEBUG_LOG}")
@@ -1527,6 +1738,12 @@ notify)
 	;;
 notify-locked)
 	do_notify
+	;;
+backup-check)
+	/usr/bin/lockf -k -s -t 0 "${BACKUP_LOCK}" timeout -k 5 150 "$0" backup-check-locked
+	;;
+backup-check-locked)
+	do_backup_check
 	;;
 resetstats)
 	rm -f "${STATS_FILE}"
